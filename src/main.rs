@@ -1,86 +1,169 @@
-mod prelude;
-mod ray;
-
+use derive_more::{Add, Mul};
+use nalgebra::{Point3, Vector2, Vector3};
+use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use prelude::*;
-use ray::*;
 
-fn hit_sphere(center: Point3f, radius: f64, r: &Ray) -> f64 {
-    let oc = center - r.origin();
-    let a = r.direction().norm_squared();
-    let h = r.direction().dot(&oc);
-    let c = oc.norm_squared() - radius * radius;
-    let discriminant = h*h - a*c;
-    if (discriminant < 0.0) { return -1.0; }
-    else { return (h - discriminant.sqrt()) / (a); }
-}
+type Point3f = Point3<f64>;
+type Vec2f = Vector2<f64>;
+type Vec3f = Vector3<f64>;
 
-fn pixel_color(ray: &Ray) -> Vec3f {
-    let t = hit_sphere(Point3f::new(0.0, 0.0, -1.0), 0.5, ray);
-
-    if (t > 0.0) {
-        let N = (ray.at(t) - Vec3f::new(0.0, 0.0, -1.0))
-            .coords
-            .normalize();
-        return 0.5 * Vec3f::new(N.x + 1.0, N.y + 1.0, N.z + 1.0);
+#[derive(Add, Mul)]
+struct Color(Vec3f);
+impl Color {
+    fn new(r: f64, g: f64, b: f64) -> Self {
+        Self(Vec3f::new(r, g, b))
     }
 
-    let unit_direction = ray.direction().normalize();
-    let a = 0.5 * (unit_direction.y + 1.0);
-    (1.0 - a) * Vec3f::new(1.0, 1.0, 1.0) + a * Vec3f::new(0.5, 0.7, 1.0)
+    fn to_rgb(&self) -> Rgb {
+        let c = |v: f64| (256.0 * v.clamp(0.0, 0.999)) as u8;
+        Rgb([c(self.0.x), c(self.0.y), c(self.0.z)])
+    }
 }
 
-pub fn color_to_rgb(color: Vec3f) -> [u8; 3] {
-    let r = color.x;
-    let g = color.y;
-    let b = color.z;
-    [
-        (256.0 * r.clamp(0.0, 0.999)) as u8,
-        (256.0 * g.clamp(0.0, 0.999)) as u8,
-        (256.0 * b.clamp(0.0, 0.999)) as u8,
-    ]
+#[derive(Clone)]
+struct Rgb([u8; 3]);
+
+struct Ray {
+    position: Point3f,
+    direction: Vec3f,
+}
+impl Ray {
+    fn at(&self, t: f64) -> Point3f {
+        self.position + self.direction * t
+    }
+}
+
+struct Viewport {
+    uv_origin: Point3f,
+    u: Vec3f,
+    v: Vec3f,
+}
+impl Viewport {
+    fn new(center: Point3f, dim: Vec2f) -> Self {
+        let u = dim.x * Vec3f::x();
+        let v = dim.y * Vec3f::y();
+        let uv_origin = center - u / 2.0 - v / 2.0;
+        Self { uv_origin, u, v }
+    }
+
+    fn point_at(&self, tu: f64, tv: f64) -> Point3f {
+        self.uv_origin + tu * self.u + tv * self.v
+    }
+}
+
+struct Image {
+    nx: u32,
+    ny: u32,
+    buffer: Vec<Rgb>,
+}
+impl Image {
+    fn new(nx: u32, ny: u32) -> Self {
+        Self {
+            nx,
+            ny,
+            buffer: vec![Rgb([0; 3]); (nx * ny) as usize],
+        }
+    }
+
+    fn set(&mut self, x: u32, y: u32, color: Color) {
+        let i = (y * self.nx + x) as usize;
+        self.buffer[i] = color.to_rgb();
+    }
+
+    fn write_to(&self, path: &str) -> std::io::Result<()> {
+        let mut file = BufWriter::new(File::create(path)?);
+        writeln!(file, "P6\n{} {}\n255", self.nx, self.ny)?;
+        for row in self.buffer.chunks(self.nx as usize).rev() {
+            for pixel in row {
+                file.write_all(&pixel.0)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Camera {
+    position: Point3f,
+    viewport: Viewport,
+}
+impl Camera {
+    fn new(position: Point3f, viewport: Viewport) -> Self {
+        Self { position, viewport }
+    }
+
+    fn render(&self, sphere: &Sphere, nx: u32, ny: u32) -> Image {
+        let mut image = Image::new(nx, ny);
+        let du = 1.0 / nx as f64;
+        let dv = 1.0 / ny as f64;
+        for y in 0..ny {
+            for x in 0..nx {
+                let tu = (x as f64 + 0.5) * du;
+                let tv = (y as f64 + 0.5) * dv;
+                let target = self.viewport.point_at(tu, tv);
+                let ray = Ray {
+                    position: self.position,
+                    direction: target - self.position,
+                };
+                image.set(x, y, world_color(sphere, &ray));
+            }
+        }
+        image
+    }
+}
+
+struct Sphere {
+    position: Point3f,
+    radius: f64,
+}
+
+fn hit_sphere(sphere: &Sphere, ray: &Ray) -> f64 {
+    let oc = sphere.position - ray.position;
+    let a = ray.direction.norm_squared();
+    let h = ray.direction.dot(&oc);
+    let c = oc.norm_squared() - sphere.radius * sphere.radius;
+    let discriminant = h * h - a * c;
+    if discriminant < 0.0 {
+        -1.0
+    } else {
+        (h - discriminant.sqrt()) / a
+    }
+}
+
+fn world_color(sphere: &Sphere, ray: &Ray) -> Color {
+    let t = hit_sphere(sphere, ray);
+    if t > 0.0 {
+        let n = (ray.at(t) - sphere.position).normalize();
+        return Color::new(n.x + 1.0, n.y + 1.0, n.z + 1.0) * 0.5;
+    }
+
+    let unit_direction = ray.direction.normalize();
+    let a = 0.5 * (unit_direction.y + 1.0);
+    Color::new(1.0, 1.0, 1.0) * (1.0 - a) + Color::new(0.5, 0.7, 1.0) * a
 }
 
 fn main() -> std::io::Result<()> {
-    let file = File::create("/tmp/output.ppm")?;
-    let mut file = BufWriter::new(file);
+    let aspect = Vec2f::new(16.0, 9.0);
 
-    let scale: u32 = 120;
-    let width: u32 = 16 * scale;
-    let height: u32 = 9 * scale;
-    let focal_length: f64 = 1.0;
-    let viewport_width: f64 = 3.55;
-    let viewport_height: f64 = 2.0;
-    let viewport_u = Vec3f::new(viewport_width, 0.0, 0.0);
-    let viewport_v = Vec3f::new(0.0, -viewport_height, 0.0);
-    let camera_center = Point3f::new(0.0,0.0,0.0);
-    let pixel_delta_u = viewport_u / (width as f64);
-    let pixel_delta_v = viewport_v / (height as f64);
-    let viewport_upper_left = camera_center
-        - Vec3f::new(0.0,0.0, focal_length)
-        - viewport_u / 2.0
-        - viewport_v / 2.0;
-    let pixel00_loc = viewport_upper_left
-        + 0.5 * (pixel_delta_u + pixel_delta_v);
+    let camera = {
+        let apex = Point3f::origin();
+        let fov = 0.75 * PI;
+        let viewport_width = 2.0;
+        let viewport_distance = 0.5 * viewport_width * (fov * 0.5).tan().recip();
+        let center = apex - viewport_distance * Vec3f::z();
+        let dim = Vec2f::new(viewport_width, viewport_width / aspect.x * aspect.y);
+        Camera::new(apex, Viewport::new(center, dim))
+    };
 
-    writeln!(file, "P6")?;
-    writeln!(file, "{} {}", width, height)?;
-    writeln!(file, "255")?;
+    let sphere = Sphere {
+        position: Point3f::new(0.0, 0.0, -0.7),
+        radius: 0.5,
+    };
 
-    for y in 0..height {
-        for x in 0..width {
-            let pixel_center = pixel00_loc
-                + (x as f64 * pixel_delta_u)
-                + (y as f64 * pixel_delta_v);
-            let ray_direction = pixel_center - camera_center;
-
-            let ray = Ray::new(camera_center, ray_direction);
-            let color = pixel_color(&ray);
-            let rgb = color_to_rgb(color);
-            file.write_all(&rgb);
-        }
-    }
+    let scale = 120.0;
+    let n = (aspect * scale).map(|v| v as u32);
+    let image = camera.render(&sphere, n.x, n.y);
+    image.write_to("/tmp/output.ppm")?;
 
     Ok(())
 }
