@@ -1,4 +1,4 @@
-use derive_more::{Add, Mul};
+use derive_more::{Add, From, Mul};
 use nalgebra::{Point3, Vector2, Vector3};
 use std::f64::consts::PI;
 use std::fs::File;
@@ -8,16 +8,18 @@ type Point3f = Point3<f64>;
 type Vec2f = Vector2<f64>;
 type Vec3f = Vector3<f64>;
 
-#[derive(Add, Mul)]
+#[derive(Add, Mul, From)]
 struct Color(Vec3f);
 impl Color {
     fn new(r: f64, g: f64, b: f64) -> Self {
         Self(Vec3f::new(r, g, b))
     }
-
     fn to_rgb(&self) -> Rgb {
         let c = |v: f64| (256.0 * v.clamp(0.0, 0.999)) as u8;
         Rgb([c(self.0.x), c(self.0.y), c(self.0.z)])
+    }
+    fn lerp(&self, other: &Color, t: f64) -> Color {
+        Color(self.0.lerp(&other.0, t))
     }
 }
 
@@ -92,7 +94,7 @@ impl Camera {
         Self { position, viewport }
     }
 
-    fn render(&self, sphere: &Sphere, nx: u32, ny: u32) -> Image {
+    fn render(&self, spheres: &[Sphere], nx: u32, ny: u32) -> Image {
         let mut image = Image::new(nx, ny);
         let du = 1.0 / nx as f64;
         let dv = 1.0 / ny as f64;
@@ -105,7 +107,7 @@ impl Camera {
                     position: self.position,
                     direction: target - self.position,
                 };
-                image.set(x, y, world_color(sphere, &ray));
+                image.set(x, y, world_color(spheres, &ray));
             }
         }
         image
@@ -116,30 +118,38 @@ struct Sphere {
     position: Point3f,
     radius: f64,
 }
+impl Sphere {
+    fn new(position: Point3f, radius: f64) -> Self {
+        Self { position, radius }
+    }
+}
 
-fn hit_sphere(sphere: &Sphere, ray: &Ray) -> f64 {
+fn raycast(sphere: &Sphere, ray: &Ray) -> Option<f64> {
     let oc = sphere.position - ray.position;
     let a = ray.direction.norm_squared();
     let h = ray.direction.dot(&oc);
     let c = oc.norm_squared() - sphere.radius * sphere.radius;
     let discriminant = h * h - a * c;
-    if discriminant < 0.0 {
-        -1.0
-    } else {
-        (h - discriminant.sqrt()) / a
-    }
+    if discriminant < 0.0 { return None; }
+    let t = (h - discriminant.sqrt()) / a;
+    (t > 0.0).then_some(t)
 }
 
-fn world_color(sphere: &Sphere, ray: &Ray) -> Color {
-    let t = hit_sphere(sphere, ray);
-    if t > 0.0 {
-        let n = (ray.at(t) - sphere.position).normalize();
-        return Color::new(n.x + 1.0, n.y + 1.0, n.z + 1.0) * 0.5;
+fn world_color(spheres: &[Sphere], ray: &Ray) -> Color {
+    let closest_sphere = spheres
+        .iter()
+        .filter_map(|sphere| raycast(sphere, ray).map(|t| (sphere, t)))
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+
+    if let Some((sphere, t)) = closest_sphere {
+        let n_hat = (ray.at(t) - sphere.position).normalize();
+        return Color::from(0.5 * n_hat.add_scalar(1.0));
     }
 
-    let unit_direction = ray.direction.normalize();
-    let a = 0.5 * (unit_direction.y + 1.0);
-    Color::new(1.0, 1.0, 1.0) * (1.0 - a) + Color::new(0.5, 0.7, 1.0) * a
+    let tlerp = 0.5 * (ray.direction.normalize().y + 1.0);
+    let white = Color::new(1.0, 1.0, 1.0);
+    let skyblue = Color::new(0.5, 0.7, 1.0);
+    white.lerp(&skyblue, tlerp)
 }
 
 fn main() -> std::io::Result<()> {
@@ -155,14 +165,14 @@ fn main() -> std::io::Result<()> {
         Camera::new(apex, Viewport::new(center, dim))
     };
 
-    let sphere = Sphere {
-        position: Point3f::new(0.0, 0.0, -0.7),
-        radius: 0.5,
-    };
+    let spheres = [
+        Sphere::new(Point3f::new(0.0, 0.0, -1.0), 0.5),
+        Sphere::new(Point3f::new(0.0, -100.5, -1.0), 100.0),
+    ];
 
     let scale = 120.0;
     let n = (aspect * scale).map(|v| v as u32);
-    let image = camera.render(&sphere, n.x, n.y);
+    let image = camera.render(&spheres, n.x, n.y);
     image.write_to("/tmp/output.ppm")?;
 
     Ok(())
